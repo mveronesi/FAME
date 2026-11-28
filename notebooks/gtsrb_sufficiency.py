@@ -259,7 +259,7 @@ def main(args: Namespace) -> None:
     x_test = np.reshape(x_test, (-1, N_INPUT))
     y_test = to_class_indices(data["y_test"])
 
-    model = load_model("./models/xairobas_gtsrb-cnn.keras")
+    model = load_model("./models/xairobas_gtsrb-10x2.keras")
 
     out_folder = Path(args.out_folder) if args.out_folder is not None \
         else Path("./results/sufficiency") / f"{maps_dir.name}_{int(time.time())}"
