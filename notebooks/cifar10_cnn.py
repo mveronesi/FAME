@@ -41,8 +41,10 @@ def main(args: Namespace):
         norm,
         str(eps).replace("0.", ""),
     )
+    maps_dir = Path(f"{dataframe_repository}/{filename}_maps").resolve()
     output_path = Path(f"{dataframe_repository}/{filename}.csv").resolve()
     print(f"Saving results to {output_path}")
+    print(f"Saving attribution maps to {maps_dir}")
     if output_path.exists() and args.overwrite:
         output_path.unlink()
 
@@ -118,6 +120,7 @@ def main(args: Namespace):
                 norm=norm,
                 means=means_avg,
                 stddev=std_avg,
+                maps_dir=maps_dir
             )
         except Exception as e:
             print(f"Error processing index {i}: {e}")
