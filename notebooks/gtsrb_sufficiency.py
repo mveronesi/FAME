@@ -323,8 +323,8 @@ def main(args: Namespace) -> None:
 if __name__ == "__main__":
     parser = ArgumentParser(description="Sufficiency / comprehensiveness test for FAME attribution maps on GTSRB.")
     parser.add_argument("--maps_dir", required=True, type=str, help="Folder with the <index>.npy attribution maps saved by gtsrb_fc.py.")
-    parser.add_argument("--metric_perturbation", choices=["zero", "gaussian"], default="zero", help="Perturbation for sufficiency and comprehensiveness (default: zero).")
-    parser.add_argument("--metric_noise_std", type=float, default=None, help="Per-coordinate Gaussian standard deviation in model input space (no clipping); required for gaussian metric perturbations.")
+    parser.add_argument("--metric_perturbation", choices=["zero", "gaussian"], default="gaussian", help="Perturbation for sufficiency and comprehensiveness (default: zero).")
+    parser.add_argument("--metric_noise_std", type=float, default=0.5, help="Per-coordinate Gaussian standard deviation in model input space (no clipping); required for gaussian metric perturbations.")
     parser.add_argument("--n_softmax_samples", type=int, default=100, help="Monte Carlo draws averaged for Gaussian metrics (default: 100).")
     parser.add_argument("--exclude_trivial", action=BooleanOptionalAction, default=True, help="Exclude explanations covering <=5%% or >=95%% of pixels from aggregation (default: enabled). All sample results are saved.")
     parser.add_argument("--pgd_rho", required=False, type=float, default=None, help="l2 budget of the PGD attack on the non-important pixels. If not specified, the PGD experiment is skipped.")
