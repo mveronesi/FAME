@@ -5,18 +5,16 @@ Consumes the binary attribution maps saved by `gtsrb_fc.py` (one `<index>.npy`
 per test sample, 1 = important pixel / explanation E, 0 = freed pixel) and
 measures, for the same Keras classifier used by FAME:
 
-- sufficiency: mean softmax when only the explanation E is kept and the
-  background B is perturbed with Gaussian noise;
-- comprehensiveness: mean softmax when the explanation E is perturbed and the
-  background B is kept;
+- sufficiency: softmax when the background B is perturbed;
+- comprehensiveness: softmax when the explanation E is perturbed;
 - a random baseline using a random pixel mask with the same cardinality as E;
 - optionally (--pgd_rho), adversarial sufficiency: softmax after an untargeted
   l2 PGD attack with budget rho restricted to the background B.
 
-The noise scheme replicates robust-XAI `sufficiency.py`: each perturbed
-coordinate receives i.i.d. Gaussian noise with standard deviation
-`noise_level / sqrt(n_perturbed_pixels)`, and the softmax is averaged over
-`n_softmax_samples` Monte Carlo draws.
+The perturbation is either zeroing (default) or additive Gaussian noise with
+fixed per-coordinate standard deviation `--metric_noise_std`. Gaussian results
+average softmax probabilities over `--n_softmax_samples` draws, without
+clipping the model inputs. The noise setting is in the model's input space.
 
 The output folder (metadata.json + samples/*.json) is compatible with
 robust-XAI `aggregate_sufficiency.py`.
@@ -30,11 +28,12 @@ from shared_gpu import configure_shared_gpu_from_argv
 configure_shared_gpu_from_argv()
 
 import json
+import math
 import pickle
 import shutil
 import time
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 import keras
 import numpy as np
@@ -59,32 +58,46 @@ def predict_softmax(model: keras.models.Model, batch: np.ndarray) -> np.ndarray:
     return softmax(model.predict(batch, verbose=0))
 
 
-def mean_softmax_under_noise(
+def softmax_with_zeroed_pixels(
     model: keras.models.Model,
     sample: np.ndarray,
-    noise_level: float,
+    pixels_to_zero: np.ndarray,
+) -> List[float]:
+    """Return classifier softmax after zeroing all channels at masked pixels."""
+    coord_mask = np.repeat(pixels_to_zero.astype(bool), CHANNEL)
+    masked_sample = np.where(coord_mask, 0, sample)
+    return predict_softmax(model, masked_sample[None])[0].tolist()
+
+
+def validate_metric_options(mode: str, noise_std: Optional[float], n_samples: int) -> None:
+    if mode not in ("zero", "gaussian"):
+        raise ValueError(f"Unknown metric perturbation: {mode}")
+    if mode == "gaussian" and (noise_std is None or not math.isfinite(noise_std) or noise_std <= 0):
+        raise ValueError("Gaussian metric perturbations require a finite positive --metric_noise_std.")
+    if mode == "gaussian" and n_samples <= 0:
+        raise ValueError("--n_softmax_samples must be positive for Gaussian metric perturbations.")
+
+
+def softmax_with_metric_perturbation(
+    model: keras.models.Model,
+    sample: np.ndarray,
     pixels_to_perturb: np.ndarray,
-    n_monte_carlo: int,
+    mode: str,
+    noise_std: Optional[float],
+    n_samples: int,
     rng: np.random.Generator,
 ) -> List[float]:
-    """
-    Mean softmax of the classifier over Monte Carlo Gaussian perturbations
-    restricted to the pixels marked with 1 in `pixels_to_perturb` (shape
-    (N_PIXELS,)). All 3 channels of a perturbed pixel are perturbed
-    (channels_last layout: pixel i -> flat coordinates 3i, 3i+1, 3i+2).
-    """
-    n_perturbed_pixels = float(pixels_to_perturb.sum())
-    if n_perturbed_pixels == 0:
-        # Nothing to perturb: return the clean softmax of the classifier.
+    """Zero masked pixels or average softmax over fixed-std Gaussian perturbations."""
+    validate_metric_options(mode, noise_std, n_samples)
+    if mode == "zero":
+        return softmax_with_zeroed_pixels(model, sample, pixels_to_perturb)
+    coord_mask = np.repeat(pixels_to_perturb.astype(bool), CHANNEL)
+    if not coord_mask.any():
         return predict_softmax(model, sample[None])[0].tolist()
-
-    assert noise_level > 0, "Noise level must be positive."
-    std = noise_level / np.sqrt(n_perturbed_pixels)
-    coord_mask = np.repeat(pixels_to_perturb.astype(np.float32), CHANNEL)
-    noise = rng.standard_normal((n_monte_carlo, N_INPUT)).astype(np.float32)
-    perturbed = sample[None] + noise * (coord_mask * std)
-    probs = predict_softmax(model, perturbed)
-    return probs.mean(axis=0).tolist()
+    assert noise_std is not None
+    noise = rng.standard_normal((n_samples, sample.size)).astype(np.float32)
+    perturbed = sample[None] + noise * coord_mask * noise_std
+    return predict_softmax(model, perturbed).mean(axis=0).tolist()
 
 
 def _model_torch_device(model: keras.models.Model) -> torch.device:
@@ -160,12 +173,17 @@ def process_sample(
     numerical_label: int,
     explanation_mask: np.ndarray,
     out_filepath: Path,
-    noise_level: float,
-    n_softmax_samples: int,
     rng: np.random.Generator,
     pgd_rho: float,
     pgd_steps: int,
+    metric_perturbation: str = "zero",
+    metric_noise_std: Optional[float] = None,
+    n_softmax_samples: int = 100,
+    metric_rng: Optional[np.random.Generator] = None,
 ) -> dict:
+    validate_metric_options(metric_perturbation, metric_noise_std, n_softmax_samples)
+    if metric_rng is None:
+        metric_rng = rng
     json_object = {}
     json_object["numerical_label"] = int(numerical_label)
     json_object["sample_height"] = IMG_SIDE
@@ -176,46 +194,39 @@ def process_sample(
     json_object["explanation_size"] = int(explanation_mask.sum())
     json_object["n_total_dimensions"] = int(explanation_mask.size)
 
-    # Experiment 1 (sufficiency): perturb everything except the explanation
-    # and measure the mean confidence of the classifier per class.
-    json_object["sufficiency_softmax"] = mean_softmax_under_noise(
+    # Sufficiency perturbs the background; comprehensiveness perturbs the explanation.
+    json_object["sufficiency_softmax"] = softmax_with_metric_perturbation(
         model=model,
         sample=sample,
-        noise_level=noise_level,
         pixels_to_perturb=1.0 - explanation_mask,
-        n_monte_carlo=n_softmax_samples,
-        rng=rng,
+        mode=metric_perturbation, noise_std=metric_noise_std,
+        n_samples=n_softmax_samples, rng=metric_rng,
     )
 
-    # Experiment 2 (comprehensiveness): perturb only the important features
-    # (the explanation) and measure the mean confidence per class.
-    json_object["perturb_explanation_softmax"] = mean_softmax_under_noise(
+    json_object["perturb_explanation_softmax"] = softmax_with_metric_perturbation(
         model=model,
         sample=sample,
-        noise_level=noise_level,
         pixels_to_perturb=explanation_mask,
-        n_monte_carlo=n_softmax_samples,
-        rng=rng,
+        mode=metric_perturbation, noise_std=metric_noise_std,
+        n_samples=n_softmax_samples, rng=metric_rng,
     )
 
     # Random baseline: a random binary mask with exactly the same number of
     # important pixels as the explanation, evaluated the same way.
     random_explanation_mask = generate_random_mask(explanation_mask, rng)
-    json_object["random_sufficiency_softmax"] = mean_softmax_under_noise(
+    json_object["random_sufficiency_softmax"] = softmax_with_metric_perturbation(
         model=model,
         sample=sample,
-        noise_level=noise_level,
         pixels_to_perturb=1.0 - random_explanation_mask,
-        n_monte_carlo=n_softmax_samples,
-        rng=rng,
+        mode=metric_perturbation, noise_std=metric_noise_std,
+        n_samples=n_softmax_samples, rng=metric_rng,
     )
-    json_object["random_perturb_explanation_softmax"] = mean_softmax_under_noise(
+    json_object["random_perturb_explanation_softmax"] = softmax_with_metric_perturbation(
         model=model,
         sample=sample,
-        noise_level=noise_level,
         pixels_to_perturb=random_explanation_mask,
-        n_monte_carlo=n_softmax_samples,
-        rng=rng,
+        mode=metric_perturbation, noise_std=metric_noise_std,
+        n_samples=n_softmax_samples, rng=metric_rng,
     )
 
     # Adversarial sufficiency: l2 PGD attack with budget pgd_rho restricted to
@@ -245,7 +256,9 @@ def process_sample(
 
 
 def main(args: Namespace) -> None:
+    validate_metric_options(args.metric_perturbation, args.metric_noise_std, args.n_softmax_samples)
     rng = np.random.default_rng(args.seed)
+    metric_rng = np.random.default_rng(args.seed)
 
     maps_dir = Path(args.maps_dir).resolve()
     map_files = sorted(maps_dir.glob("*.npy"), key=lambda p: int(p.stem))
@@ -295,11 +308,13 @@ def main(args: Namespace) -> None:
             numerical_label=int(y_test[sample_index]),
             explanation_mask=explanation_mask,
             out_filepath=out_folder_samples / f"{sample_index:05d}.json",
-            noise_level=args.noise_level,
-            n_softmax_samples=args.n_softmax_samples,
             rng=rng,
             pgd_rho=args.pgd_rho,
             pgd_steps=args.pgd_steps,
+            metric_perturbation=args.metric_perturbation,
+            metric_noise_std=args.metric_noise_std,
+            n_softmax_samples=args.n_softmax_samples,
+            metric_rng=metric_rng,
         )
     print(f"Done. Results in {out_folder}")
 
@@ -307,8 +322,9 @@ def main(args: Namespace) -> None:
 if __name__ == "__main__":
     parser = ArgumentParser(description="Sufficiency / comprehensiveness test for FAME attribution maps on GTSRB.")
     parser.add_argument("--maps_dir", required=True, type=str, help="Folder with the <index>.npy attribution maps saved by gtsrb_fc.py.")
-    parser.add_argument("--noise_level", required=False, type=float, default=15.0, help="Noise level for the sufficiency perturbations (same scheme as robust-XAI, default matches its GTSRB setting).")
-    parser.add_argument("--n_softmax_samples", required=False, type=int, default=100, help="Number of Monte Carlo noise draws to average the softmax over.")
+    parser.add_argument("--metric_perturbation", choices=["zero", "gaussian"], default="zero", help="Perturbation for sufficiency and comprehensiveness (default: zero).")
+    parser.add_argument("--metric_noise_std", type=float, default=None, help="Per-coordinate Gaussian standard deviation in model input space (no clipping); required for gaussian metric perturbations.")
+    parser.add_argument("--n_softmax_samples", type=int, default=100, help="Monte Carlo draws averaged for Gaussian metrics (default: 100).")
     parser.add_argument("--pgd_rho", required=False, type=float, default=None, help="l2 budget of the PGD attack on the non-important pixels. If not specified, the PGD experiment is skipped.")
     parser.add_argument("--pgd_steps", required=False, type=int, default=50, help="Number of PGD steps (step size is 2.5 * pgd_rho / pgd_steps).")
     parser.add_argument("--out_folder", required=False, type=str, default=None, help="Output folder for the results.")
