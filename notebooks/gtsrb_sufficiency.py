@@ -17,11 +17,12 @@ average softmax probabilities over `--n_softmax_samples` draws, without
 clipping the model inputs. The noise setting is in the model's input space.
 
 The output folder (metadata.json + samples/*.json) is compatible with
-robust-XAI `aggregate_sufficiency.py`.
+robust-XAI `aggregate_sufficiency.py`. All samples are saved; by default
+aggregation excludes explanations covering <=5% or >=95% of pixels.
 """
 
 import os
-from argparse import ArgumentParser, Namespace
+from argparse import ArgumentParser, BooleanOptionalAction, Namespace
 
 os.environ["KERAS_BACKEND"] = "torch"
 from shared_gpu import configure_shared_gpu_from_argv
@@ -325,6 +326,7 @@ if __name__ == "__main__":
     parser.add_argument("--metric_perturbation", choices=["zero", "gaussian"], default="zero", help="Perturbation for sufficiency and comprehensiveness (default: zero).")
     parser.add_argument("--metric_noise_std", type=float, default=None, help="Per-coordinate Gaussian standard deviation in model input space (no clipping); required for gaussian metric perturbations.")
     parser.add_argument("--n_softmax_samples", type=int, default=100, help="Monte Carlo draws averaged for Gaussian metrics (default: 100).")
+    parser.add_argument("--exclude_trivial", action=BooleanOptionalAction, default=True, help="Exclude explanations covering <=5%% or >=95%% of pixels from aggregation (default: enabled). All sample results are saved.")
     parser.add_argument("--pgd_rho", required=False, type=float, default=None, help="l2 budget of the PGD attack on the non-important pixels. If not specified, the PGD experiment is skipped.")
     parser.add_argument("--pgd_steps", required=False, type=int, default=50, help="Number of PGD steps (step size is 2.5 * pgd_rho / pgd_steps).")
     parser.add_argument("--out_folder", required=False, type=str, default=None, help="Output folder for the results.")
